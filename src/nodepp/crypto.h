@@ -20,7 +20,7 @@
 
 /*────────────────────────────────────────────────────────────────────────────*/
 
-#define NODEPP_CRYPTO_INITIALIZATOR() /*unused*/
+#define NODEPP_CRYPTO_INITIALIZATOR() psa_crypto_init()
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_PLATFORM_FREE_MACRO   NODEPP_ALLOC().free
 #define MBEDTLS_PLATFORM_CALLOC_MACRO NODEPP_ALLOC().calloc
@@ -35,12 +35,14 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/md.h>
 #include <mbedtls/ecp.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/x509.h>
 #include <mbedtls/error.h>
 #include <mbedtls/cipher.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
 #include <mbedtls/platform.h>
 
 /*────────────────────────────────────────────────────────────────────────────*/
@@ -890,6 +892,126 @@ public:
     bool is_available() const noexcept { return obj->state == 1; }
     bool is_closed()    const noexcept { return obj->state == 0; }
     void close()        const noexcept { free(); }
+
+};}
+
+/*────────────────────────────────────────────────────────────────────────────*/
+
+namespace nodepp { class X509_t {
+protected:
+
+    struct NODE {
+        mbedtls_x509write_cert   crt ;
+        mbedtls_pk_context       pkey;
+        mbedtls_entropy_context  entropy;
+        mbedtls_ctr_drbg_context ctr_drbg;
+        bool state = 0;
+
+        NODE() {
+            mbedtls_x509write_crt_init( &crt );
+            mbedtls_pk_init( &pkey );
+            mbedtls_entropy_init( &entropy );
+            mbedtls_ctr_drbg_init( &ctr_drbg );
+        }
+
+       ~NODE() {
+            mbedtls_x509write_crt_free( &crt );
+            mbedtls_pk_free( &pkey );
+            mbedtls_entropy_free( &entropy );
+            mbedtls_ctr_drbg_free( &ctr_drbg );
+        }
+    };  ptr_t<NODE> obj;
+
+public:
+
+    X509_t() : obj( 0UL ) {
+        NODEPP_CRYPTO_INITIALIZATOR();
+        mbedtls_ctr_drbg_seed( &obj->ctr_drbg, mbedtls_entropy_func,
+                               &obj->entropy, NULL, 0 );
+        obj->state = 1;
+    }
+
+   ~X509_t() noexcept { if( obj.count() > 1 ){ return; } free(); }
+
+    mbedtls_x509write_cert get_cert() const noexcept { return obj->crt ; }
+
+    mbedtls_pk_context     get_pkey() const noexcept { return obj->pkey; }
+
+    int generate( string_t _name, string_t _contry, string_t _organization ) const noexcept {
+
+        string_t subj = regex::format( "CN=${0},O=${1},C=${2}", _name, _organization, _contry );
+
+        mbedtls_pk_setup( &obj->pkey, mbedtls_pk_info_from_type( MBEDTLS_PK_ECKEY ) );
+        mbedtls_ecp_gen_key( MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec( obj->pkey ),
+                             mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+
+        mbedtls_x509write_crt_set_subject_name( &obj->crt, subj.get() );
+        mbedtls_x509write_crt_set_issuer_name ( &obj->crt, subj.get() );
+
+        mbedtls_x509write_crt_set_version( &obj->crt, MBEDTLS_X509_CRT_VERSION_3 );
+        mbedtls_x509write_crt_set_md_alg( &obj->crt, MBEDTLS_MD_SHA256 );
+        mbedtls_x509write_crt_set_subject_key( &obj->crt, &obj->pkey );
+        mbedtls_x509write_crt_set_issuer_key ( &obj->crt, &obj->pkey );
+
+        mbedtls_mpi serial; mbedtls_mpi_init( &serial );
+        mbedtls_mpi_lset( &serial, 1 );
+        mbedtls_x509write_crt_set_serial( &obj->crt, &serial );
+        mbedtls_mpi_free( &serial );
+
+        mbedtls_x509write_crt_set_validity( &obj->crt, "19700101000000", "99991231235959" );
+
+        mbedtls_x509write_crt_set_basic_constraints( &obj->crt, 0, -1 );
+        mbedtls_x509write_crt_set_key_usage( &obj->crt,
+            MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_ENCIPHERMENT );
+
+        mbedtls_asn1_sequence eku;
+        memset( &eku, 0, sizeof(eku) );
+        eku.buf.tag = MBEDTLS_ASN1_OID;
+        eku.buf.len = MBEDTLS_OID_SIZE( MBEDTLS_OID_SERVER_AUTH );
+        eku.buf.p   = (uchar*) MBEDTLS_OID_SERVER_AUTH;
+        mbedtls_x509write_crt_set_ext_key_usage( &obj->crt, &eku );
+
+        mbedtls_x509_san_list san;
+        memset( &san, 0, sizeof(san) );
+        san.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+        san.node.san.unstructured_name.p   = (uchar*) "localhost";
+        san.node.san.unstructured_name.len = strlen( "localhost" );
+        mbedtls_x509write_crt_set_subject_alternative_name( &obj->crt, &san );
+
+        mbedtls_x509write_crt_set_subject_key_identifier( &obj->crt );
+        mbedtls_x509write_crt_set_authority_key_identifier( &obj->crt );
+
+        obj->state = 1; return 1;
+    }
+
+    string_t write_certificate_to_memory() const noexcept {
+        uchar buf[4096]; memset( buf, 0, sizeof(buf) );
+        int ret = mbedtls_x509write_crt_pem( &obj->crt, buf, sizeof(buf),
+                                             mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+        if( ret != 0 ){ return nullptr; }
+        return string_t( (char*) buf );
+    }
+
+    string_t write_private_key_to_memory() const noexcept {
+        uchar buf[4096]; memset( buf, 0, sizeof(buf) );
+        int ret = mbedtls_pk_write_key_pem( &obj->pkey, buf, sizeof(buf) );
+        if( ret != 0 ){ return nullptr; }
+        return string_t( (char*) buf );
+    }
+
+    int write_certificate( const string_t& path ) const noexcept {
+        if( fs::write_file( path, write_certificate_to_memory() ).await() )
+          { return -1; } return 1;
+    }
+
+    int write_private_key( const string_t& path ) const noexcept {
+        if( fs::write_file( path, write_private_key_to_memory() ).await() )
+          { return -1; } return 1;
+    }
+
+    void free() const noexcept {
+        if( obj->state == 0 ){ return; } obj->state = 0;
+    }
 
 };}
 

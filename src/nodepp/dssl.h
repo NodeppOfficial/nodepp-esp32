@@ -16,6 +16,7 @@
 /*────────────────────────────────────────────────────────────────────────────*/
 
 #include "initializer.h"
+#include "socket.h"
 #include "crypto.h"
 
 #include "mbedtls/ssl.h"
@@ -50,22 +51,23 @@ protected:
         
         ptr_t<onSNI> sni ; uchar state = 0;
         string_t key_path, crt_path;
+        ptr_t<X509_t>   x509;
 
         NODE() {
-            mbedtls_ssl_init       (&ssl) ;
-            mbedtls_ssl_config_init(&conf);
-            mbedtls_x509_crt_init  (&cert);
             mbedtls_pk_init        (&pkey);
+            mbedtls_ssl_init       (&ssl) ;
+            mbedtls_x509_crt_init  (&cert);
+            mbedtls_ssl_config_init(&conf);
             mbedtls_entropy_init   (&entropy);
             mbedtls_ctr_drbg_init  (&ctr_drbg);
             mbedtls_ssl_cookie_init(&cookie_ctx);
         }
 
        ~NODE() {
-            mbedtls_ssl_free       (&ssl) ;
-            mbedtls_ssl_config_free(&conf);
-            mbedtls_x509_crt_free  (&cert);
             mbedtls_pk_free        (&pkey);
+            mbedtls_ssl_free       (&ssl) ;
+            mbedtls_x509_crt_free  (&cert);
+            mbedtls_ssl_config_free(&conf);
             mbedtls_entropy_free   (&entropy);
             mbedtls_ctr_drbg_free  (&ctr_drbg);
             mbedtls_ssl_cookie_free(&cookie_ctx);
@@ -83,59 +85,55 @@ protected:
 
     /*─······································································─*/
 
-    static int bio_write( void *b, const uchar *buf, size_t len ) {
-    if( b==nullptr ){ return -1; }
-
-        auto stream = (socket_t*)b;
+    static int bio_write( void *b, const uchar *buf, size_t len ) { do {
+    
+        auto stream = (socket_t*)b; if( b==nullptr ){ break; }
         auto nlen   = min( (ulong)len, stream->get_buffer_size() );
 
-        if( stream->is_closed() ){ return -1; }
-        int c = stream->socket_t::__write( (char*)buf, nlen ); 
+        if( stream->is_closed() ){ break; }
+        int c = stream->socket_t::__write( (char*) buf, nlen ); 
 
         if  ( c<=0 ){
         if  ( stream->socket_t::is_waiting() )
             { return MBEDTLS_ERR_SSL_WANT_WRITE; }
-        else{ stream->socket_t::stop(); return -1; }}
+        else{ stream->socket_t::stop(); break  ; }}
 
-    return c; }
+    return c; } while(0); return -1; }
 
-    static int bio_read( void *b, uchar *buf, size_t len ) {
-    if( b==nullptr ){ return -1; }
+    static int bio_read( void *b, uchar *buf, size_t len ) { do {
 
-        auto stream = (socket_t*) b;
+        auto stream = (socket_t*) b; if( b==nullptr ){ break; }
         auto nlen   = min( (ulong)len, stream->get_buffer_size() );
 
-        if( stream->is_closed() ){ return -1; }
-        int c = stream->socket_t::__read( buf, nlen );
+        if( stream->is_closed() ){ break; }
+        int c = stream->socket_t::__read( (char*) buf, nlen );
 
         if  ( c<=0 ){
         if  ( stream->socket_t::is_waiting() )
             { return MBEDTLS_ERR_SSL_WANT_READ; }
-        else{ stream->socket_t::stop(); return -1; }}
+        else{ stream->socket_t::stop(); break ; }}
 
-    return c; }
+    return c; } while(0); return -1; }
 
     /*─······································································─*/
 
     template< class T >
     int is_blocked( T* stream, int c ) const noexcept { 
-    if( c<=0 && !stream->is_closed() ){
-
-        if( c==MBEDTLS_ERR_SSL_WANT_WRITE ||
-            c==MBEDTLS_ERR_SSL_WANT_READ
-        ) { return 1; }
-
-    } return stream->is_closed() ? -1 : c; }
+        return ( c==MBEDTLS_ERR_SSL_WANT_WRITE           ||
+                 c==MBEDTLS_ERR_SSL_WANT_READ            ||
+                 c==MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS    ||
+                 c==MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS   ||
+                 c==MBEDTLS_ERR_SSL_HELLO_VERIFY_REQUIRED 
+        );
+    }
 
     /*─······································································─*/
 
     static int sni_callback( void *arg, mbedtls_ssl_context *ssl, const uchar *name, size_t len ) {
         if( name==nullptr || ssl==nullptr || arg==nullptr || len==0 ){ return 0; }
         
-        onSNI func = *((onSNI*)arg); 
-
-        string_t servername((char*)name, (ulong)len);
-        dssl_t* new_ssl_obj = func( servername );
+        string_t servername((char*)name, (ulong)len); onSNI* func = (onSNI*) arg; 
+        dssl_t* new_ssl_obj = func->emit(servername);
         
         if( new_ssl_obj != nullptr ){ 
             return mbedtls_ssl_set_hs_own_cert( 
@@ -147,91 +145,82 @@ protected:
 
     /*─······································································─*/
 
-    int configure_context( int mode ) { 
-    int x = 1; 
+    int configure_context() const noexcept {
 
-        mbedtls_ssl_config_defaults(&obj->conf, mode & STATE::SSL_STATE_SERVER ? 
+        mbedtls_ssl_config_defaults(&obj->conf, is_server() ?
                                      MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT,
                                      MBEDTLS_SSL_TRANSPORT_STREAM, 
                                      MBEDTLS_SSL_PRESET_DEFAULT
         );
 
-        mbedtls_ssl_conf_rng(&obj->conf, mbedtls_ctr_drbg_random, &obj->ctr_drbg);
+        if( obj->sni != nullptr ) 
+          { mbedtls_ssl_conf_sni(&obj->conf, sni_callback, obj->sni.get()); }
 
-        if( mode & STATE::SSL_STATE_SERVER ) {
+        if( !obj->crt_path.empty() && !obj->key_path.empty() ) {
             
-            if( obj->cert != nullptr ) {
-            if( mbedtls_ssl_conf_own_cert(&obj->conf, &obj->cert, &obj->pkey) != 0 ) 
-              { return -1; } }
+            mbedtls_x509_crt_parse_file( &obj->cert, obj->crt_path.get() );
+            mbedtls_pk_parse_keyfile   ( &obj->pkey, obj->key_path.get()  , NULL, mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+            mbedtls_ssl_conf_own_cert  ( &obj->conf, &obj->cert, &obj->pkey );
 
-            elif( !obj->crt_path.empty() && !obj->key_path.empty() ) {
-                
-                if( mbedtls_x509_crt_parse_file(&obj->cert, obj->crt_path.get()) != 0 ){ return -1; }
-                if( mbedtls_pk_parse_keyfile(&obj->pkey, obj->key_path.get(), NULL, mbedtls_ctr_drbg_random, &obj->ctr_drbg ) != 0 
-                ) { return -1; }
-                if( mbedtls_ssl_conf_own_cert(&obj->conf, &obj->cert, &obj->pkey) != 0 ){ return -1; }
+        } elif( !obj->x509.null() ) { 
 
-            } else { return -1; }
+            auto cert = obj->x509->write_certificate_to_memory();
+            auto key  = obj->x509->write_private_key_to_memory();
 
-            mbedtls_ssl_conf_authmode(&obj->conf, MBEDTLS_SSL_VERIFY_NONE);
-            mbedtls_ssl_cookie_setup     (&obj->cookie_ctx, mbedtls_ctr_drbg_random, &obj->ctr_drbg);
-            mbedtls_ssl_conf_dtls_cookies(&obj->conf, 
-                                           mbedtls_ssl_cookie_write, 
-                                           mbedtls_ssl_cookie_check, 
-                                          &obj->cookie_ctx);
+            mbedtls_x509_crt_parse   ( &obj->cert, (const uchar*)cert.get(), cert.size()+1 );
+            mbedtls_pk_parse_key     ( &obj->pkey, (const uchar*)key .get(), key .size()+1  , NULL, 0, mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+            mbedtls_ssl_conf_own_cert( &obj->conf, &obj->cert, &obj->pkey );
 
-            if( obj->cert.next != nullptr ) {
-                mbedtls_ssl_conf_ca_chain(&obj->conf, obj->cert.next, NULL);
-            }
+        } else { return -1; }
 
-            if( obj->sni != nullptr ) {
-                mbedtls_ssl_conf_sni(&obj->conf, sni_callback, obj->sni.get());
-            }
+        mbedtls_ssl_cookie_setup     (&obj->cookie_ctx, mbedtls_ctr_drbg_random, &obj->ctr_drbg);
+        mbedtls_ssl_conf_rng         (&obj->conf, mbedtls_ctr_drbg_random, &obj->ctr_drbg);
+        mbedtls_ssl_conf_authmode    (&obj->conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_dtls_cookies(&obj->conf, 
+                                       mbedtls_ssl_cookie_write, 
+                                       mbedtls_ssl_cookie_check, 
+                                      &obj->cookie_ctx);
 
+        auto crt = obj->cert.next; while( crt!=nullptr ){
+             mbedtls_ssl_conf_ca_chain(&obj->conf, crt, NULL); 
+             crt = crt->next;
         }
 
-        // mbedtls_ssl_conf_min_version(&obj->conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
-
-        return 1; 
-    }
+        mbedtls_ssl_conf_min_version(&obj->conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+        mbedtls_ssl_conf_max_version(&obj->conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+        
+    return 1; }
 
     /*─······································································─*/
 
 public:
 
-    dssl_t() : obj( 0UL ) {
-    NODEPP_CRYPTO_INITIALIZATOR();
-        mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
-        obj->state = STATE::DSSL_STATE_USED;
-    }
-
-    dssl_t( const string_t& key, const string_t& cert ) : obj( 0UL ) {
-    NODEPP_CRYPTO_INITIALIZATOR();
+    dssl_t( const string_t& key, const string_t& cert ) : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
         mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
         obj->key_path = key; obj->crt_path = cert;
         obj->state = STATE::DSSL_STATE_USED;
     }
 
-    dssl_t( dssl_t& xtc, int /*unused*/ ) : obj( 0UL ) { 
-    NODEPP_CRYPTO_INITIALIZATOR();
+    dssl_t( dssl_t& xtc, int /*unused*/ ) : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
         mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
         mbedtls_ssl_setup(&obj->ssl, &xtc.obj->conf);
-        obj->state = STATE::DSSL_STATE_USED; obj->state = xtc.obj->state;
+        obj->state = STATE::DSSL_STATE_USED;
     }
+
+    dssl_t() : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
+        mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
+    thread_local static ptr_t<X509_t> cert; if( cert.null() ) {
+        cert= type::bind( X509_t() ); 
+        cert->generate( "Node", "Node", "Node" );
+    }   obj->state = STATE::DSSL_STATE_USED; obj->x509 = cert; }
 
     /*─······································································─*/
 
-    int create_server() { return configure_context( STATE::SSL_STATE_SERVER ); }
+    int create_server() { obj->state|= STATE::DSSL_STATE_SERVER; return configure_context(); }
 
-    int create_client() { return configure_context( 0x00 ); }
-    
+    int create_client() { obj->state&=~STATE::DSSL_STATE_SERVER; return configure_context(); }
+
     /*─······································································─*/
-
-    void set_password( const char* /*pass*/ ) const noexcept {
-    //   if( !is_available() ){ return; }
-    //   SSL_CTX_set_default_passwd_cb( obj->ctx, &SNI_CLB );
-    //   SSL_CTX_set_default_passwd_cb_userdata( obj->ctx, (void*)pass );
-    }
 
     int set_hostname( const string_t& name ) const noexcept {
         if( !is_available() ){ return -1; }
@@ -245,23 +234,18 @@ public:
 
     /*─······································································─*/
 
-    template<class T> int _connect( T* stream ) const noexcept {
-        if( is_connected() ){ return 1; }
+    template<class T> int _connect( T* stream ) const noexcept { do {
+    if( is_connected() ){ break; }
 
-        mbedtls_ssl_set_bio( &obj->ssl, (void*)stream, bio_write, bio_read, NULL );
         mbedtls_ssl_set_client_transport_id( &obj->ssl, (const uchar*)&obj->ssl, sizeof(void*) );
-
-        int c = mbedtls_ssl_handshake( &obj->ssl ); 
+        mbedtls_ssl_set_bio( &obj->ssl, (void*)stream, bio_write, bio_read, NULL );
         
-        if( c==MBEDTLS_ERR_SSL_WANT_WRITE ||
-            c==MBEDTLS_ERR_SSL_WANT_READ
-        ) { return -2; }
+        int c = mbedtls_ssl_handshake( &obj->ssl ); if( c==0 ) {
+            const char* alpn = mbedtls_ssl_get_alpn_protocol( &obj->ssl );
+            obj->state|= STATE::DSSL_STATE_CONNECTED; break;
+        } elif( is_blocked( stream, c ) ){ return -2; } 
 
-        if( c == 0 ) {
-            obj->state |= STATE::DSSL_STATE_CONNECTED;
-        return 1; }
-
-    return -1; }
+    return -1; } while(0); return 1; }
 
     /*─······································································─*/
 
@@ -275,27 +259,23 @@ public:
 
     template<class T>
     int __read( T* stream, char* bf, ulong sx ) const noexcept {
-        if( !is_available() || stream->is_closed() ){ return -1; }
-        
-        int conn = _connect ( stream );
-        if( conn<= 0 ){ return conn; }
+        if( !is_available()|| stream->is_closed() ){ return -1; }
+        int c=0; if( ( c=_connect ( stream ) )<=0 ){ return  c; }
 
-        mbedtls_ssl_set_bio(&obj->ssl, (void*)stream, bio_write, bio_read, NULL);
-        int c = mbedtls_ssl_read( &obj->ssl, (uchar*)bf, sx ); 
+        mbedtls_ssl_set_bio(&obj->ssl, (void *)stream, bio_write, bio_read, NULL);
+        c= mbedtls_ssl_read( &obj->ssl,(uchar*)bf, sx ); 
         
-    return is_blocked(c); }
+    return is_blocked( stream, c ) ? -2 : c; }
 
     template<class T>
     int __write( T* stream, char* bf, ulong sx ) const noexcept {
-        if( !is_available() || stream->is_closed() ){ return -1; }
-        
-        int conn = _connect ( stream );
-        if( conn<= 0 ){ return conn; }
+        if( !is_available()|| stream->is_closed() ){ return -1; }
+        int c=0; if( ( c=_connect ( stream ) )<=0 ){ return  c; }
 
-        mbedtls_ssl_set_bio(&obj->ssl, (void*)stream, bio_write, bio_read, NULL);
-        int c =  mbedtls_ssl_write( &obj->ssl, (const uchar*)bf, sx );
+        mbedtls_ssl_set_bio(&obj->ssl, (void *)stream, bio_write, bio_read, NULL);
+        c=mbedtls_ssl_write(&obj->ssl, (const uchar*)bf, sx );
         
-    return is_blocked(c); }
+    return is_blocked( stream, c ) ? -2 : c; }
     
     /*─······································································─*/
 
@@ -317,7 +297,7 @@ public:
 
     /*─······································································─*/
 
-    void set_sni_callback ( onSNI callback ) const noexcept { 
+    void set_sni_callback ( const onSNI& callback ) const noexcept { 
          obj->sni = type::bind( callback ); 
     }
 
@@ -341,12 +321,7 @@ public:
 
 /*────────────────────────────────────────────────────────────────────────────*/
 
-#include "socket.h"
-#include "fs.h"
-
-/*────────────────────────────────────────────────────────────────────────────*/
-
-namespace nodepp { class dsocket_t : public socket_t { public: ptr_t<dssl_t> ssl; 
+namespace nodepp { class dsocket_t : public socket_t { public: ptr_t<dssl_t> ssl;
     
     dsocket_t( dssl_t ctx, int df, ulong size=NODEPP_CHUNK_SIZE ) noexcept :
     socket_t ( df, size ), ssl({ dssl_t( ctx, df ) }) {}

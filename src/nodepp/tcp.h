@@ -88,9 +88,7 @@ public:
             onError.emit(err); return err; 
         }   
         
-        clb(sk); onOpen.emit(sk); 
-    
-        auto self= type::bind     ( this ); 
+        auto self= type::bind     ( this ); clb(sk); onOpen.emit(sk); 
         auto e   = ptr_t<uchar_64>({0ULL});
 
         process::poll( sk, POLL_STATE::READ | POLL_STATE::EDGE, [=](){
