@@ -1,267 +1,373 @@
+/*
+ * Copyright 2023 The Nodepp Project Authors. All Rights Reserved.
+ *
+ * Licensed under the MIT (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://github.com/NodeppOfficial/nodepp/blob/main/LICENSE
+ */
+
+/*────────────────────────────────────────────────────────────────────────────*/
+
 #ifndef NODEPP_SSL
 #define NODEPP_SSL
-#define OPENSSL_API_COMPAT 0x10100000L
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
 
 /*────────────────────────────────────────────────────────────────────────────*/
 
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-#include "fs.h"
+#include "initializer.h"
+#include "socket.h"
+#include "crypto.h"
+
+#include "mbedtls/ssl.h"
+#include "mbedtls/error.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
 
 /*────────────────────────────────────────────────────────────────────────────*/
 
-namespace nodepp { class ssl_t { 
+namespace nodepp { class ssl_t {
 protected:
-    
+
     using onSNI = function_t<ssl_t*,string_t>;
 
+    enum STATE : uchar { 
+         SSL_STATE_UNKNOWN   = 0b00000000,
+         SSL_STATE_USED      = 0b00000010,
+         SSL_STATE_CONNECTED = 0b00000001,
+         SSL_STATE_SERVER    = 0b10000000
+    };
+
     struct NODE {
-        int          tpy = SSL_FILETYPE_PEM;
-        string_t     key, crt, chn;
-        SSL_CTX*     ctx = nullptr;
-        SSL*         ssl = nullptr;
-        bool         srv = 0;
-        bool         cnn = 0;
-        ptr_t<onSNI> fnc;
-    };  ptr_t<NODE> obj;
-    
-    /*─······································································─*/
 
-    SSL_CTX* create_server_context() const noexcept {
-        const SSL_METHOD *method; method = TLS_server_method();
-        SSL_CTX* ctx = SSL_CTX_new( method );
-        SSL_CTX_set_read_ahead( ctx, 1 );
-        SSL_CTX_set_timeout( ctx, 0 );
-        return ctx;
-    }
-    
-    /*─······································································─*/
-
-    SSL_CTX* create_client_context() const noexcept {
-        const SSL_METHOD *method; method = TLS_client_method();
-        SSL_CTX* ctx = SSL_CTX_new( method ); 
-        SSL_CTX_set_read_ahead( ctx, 1 );
-        SSL_CTX_set_timeout( ctx, 0 );
-        return ctx;
-    }
-    
-    /*─······································································─*/
-
-    int configure_context( SSL_CTX* ctx, const string_t& key, const string_t& crt, const string_t& chn ) const noexcept { 
-        int x = 1; 
-
-        if( !chn.empty() && x==1 ) x=SSL_CTX_use_certificate_chain_file( ctx, (char*)chn );
-        if( !crt.empty() && x==1 ) x=SSL_CTX_use_certificate_file      ( ctx, (char*)crt, obj->tpy );
-        if( !key.empty() && x==1 ) x=SSL_CTX_use_PrivateKey_file       ( ctx, (char*)key, obj->tpy );
+        mbedtls_ssl_context      ssl;
+        mbedtls_ssl_config       conf;
+        mbedtls_x509_crt         cert;
+        mbedtls_pk_context       pkey;
+        mbedtls_entropy_context  entropy;
+        mbedtls_ctr_drbg_context ctr_drbg;
         
-        return x==1 ? 1 : -1;
-    }
+        string_t key_path, crt_path, alpn;
+        ptr_t<string_t> protocol_list;
+        ptr_t<char*>    alpn_list;
+        ptr_t<X509_t>   x509;
+        ptr_t<onSNI>    sni ;
+
+        uchar state = 0;
+
+        NODE() {
+            mbedtls_pk_init        (&pkey);
+            mbedtls_ssl_init       (&ssl) ;
+            mbedtls_x509_crt_init  (&cert);
+            mbedtls_ssl_config_init(&conf);
+            mbedtls_entropy_init   (&entropy);
+            mbedtls_ctr_drbg_init  (&ctr_drbg);
+        }
+
+       ~NODE() {
+            mbedtls_pk_free        (&pkey);
+            mbedtls_ssl_free       (&ssl) ;
+            mbedtls_x509_crt_free  (&cert);
+            mbedtls_ssl_config_free(&conf);
+            mbedtls_entropy_free   (&entropy);
+            mbedtls_ctr_drbg_free  (&ctr_drbg);
+        }
+
+    };  ptr_t<NODE> obj;
+
+    /*─······································································─*/
+    
+    bool is_connected() const noexcept { return obj->state & STATE::SSL_STATE_CONNECTED; }
+
+    bool    is_server() const noexcept { return obj->state & STATE::SSL_STATE_SERVER; }
+
+    bool is_available() const noexcept { return obj->state & STATE::SSL_STATE_USED; }
+
+    /*─······································································─*/
+
+    static int bio_write( void *b, const uchar *buf, size_t len ) { do {
+
+        auto stream = (socket_t*)b; if( b==nullptr ){ break; }
+        auto nlen   = min( (ulong)len, stream->get_buffer_size() );
+
+        if( stream->is_closed() ){ break; }
+        int c = stream->socket_t::__write( (char*) buf, nlen ); 
+
+        if  ( c<=0 ){
+        if  ( stream->socket_t::is_waiting() )
+            { return MBEDTLS_ERR_SSL_WANT_WRITE; }
+        else{ stream->socket_t::stop(); break  ; }}
+
+    return c; } while(0); return -1; }
+
+    static int bio_read( void *b, uchar *buf, size_t len ) { do {
+
+        auto stream = (socket_t*) b; if( b==nullptr ){ break; }
+        auto nlen   = min( (ulong)len, stream->get_buffer_size() );
+
+        if( stream->is_closed() ){ break; }
+        int c = stream->socket_t::__read( (char*) buf, nlen );
+
+        if  ( c<=0 ){
+        if  ( stream->socket_t::is_waiting() )
+            { return MBEDTLS_ERR_SSL_WANT_READ; }
+        else{ stream->socket_t::stop(); break ; }}
+
+    return c; } while(0); return -1; }
     
     /*─······································································─*/
 
-    static int servername_handler( SSL* ssl, int* /*unused*/, void* arg ) {
-        const char* servername = SSL_get_servername( ssl, TLSEXT_NAMETYPE_host_name );
-        onSNI func = *((onSNI*)arg); if( servername ){ ssl_t* xtc = func(servername); 
-            if( xtc != nullptr ){ xtc->create_server();
-                SSL_CTX* v = SSL_set_SSL_CTX( ssl, xtc->get_ctx() );
-                if( v != xtc->get_ctx() ) return SSL_TLSEXT_ERR_NOACK;
-            }
-        }   return SSL_TLSEXT_ERR_OK;
-    }
-    
-    /*─······································································─*/
-
-    bool is_blocked( const int& c ) const noexcept { if( c < 0 ){
-        int error =  SSL_get_error( obj->ssl, c ); return ( 
-            error == SSL_ERROR_WANT_CLIENT_HELLO_CB ||
-            error == SSL_ERROR_WANT_X509_LOOKUP     ||
-            error == SSL_ERROR_WANT_ASYNC_JOB       ||
-            error == SSL_ERROR_WANT_CONNECT         ||
-            error == SSL_ERROR_WANT_ACCEPT          ||
-            error == SSL_ERROR_WANT_WRITE           ||
-            error == SSL_ERROR_WANT_ASYNC           ||
-            error == SSL_ERROR_WANT_READ
+    template< class T >
+    int is_blocked( T* stream, int c ) const noexcept { 
+        return ( c==MBEDTLS_ERR_SSL_WANT_WRITE           ||
+                 c==MBEDTLS_ERR_SSL_WANT_READ            ||
+                 c==MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS    ||
+                 c==MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS   ||
+                 c==MBEDTLS_ERR_SSL_HELLO_VERIFY_REQUIRED 
         );
-    } return 0; }
+    }
 
     /*─······································································─*/
 
-    bool is_error( const int& c ) const noexcept { if( c < 0 ){
-        int error =  SSL_get_error( obj->ssl, c ); return ( 
-            error == SSL_ERROR_ZERO_RETURN          ||
-            error == SSL_ERROR_SYSCALL              ||
-            error == SSL_ERROR_SSL
+    static int sni_callback( void *arg, mbedtls_ssl_context *ssl, const uchar *name, size_t len ) {
+        if( name==nullptr || ssl==nullptr || arg==nullptr || len==0 ){ return 0; }
+        
+        string_t servername((char*)name,(ulong)len); onSNI* func = (onSNI*) arg; 
+        ssl_t* new_ssl_obj = func->emit(servername);
+        
+        if( new_ssl_obj != nullptr ){ 
+            return mbedtls_ssl_set_hs_own_cert(
+                   ssl, &new_ssl_obj->obj->cert, 
+                   /**/ &new_ssl_obj->obj->pkey
+        ); }
+
+    return 0; }
+
+    /*─······································································─*/
+
+    int configure_context() const noexcept { 
+
+        mbedtls_ssl_config_defaults(&obj->conf, is_server()?
+                                     MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT,
+                                     MBEDTLS_SSL_TRANSPORT_STREAM,
+                                     MBEDTLS_SSL_PRESET_DEFAULT
         );
-    } return 0; }
-    
-    /*─······································································─*/
 
-    void set_ctx_sni( SSL_CTX* ctx, onSNI* func ) const noexcept {
-        SSL_CTX_set_tlsext_servername_callback( ctx, servername_handler );
-        SSL_CTX_set_tlsext_servername_arg( ctx, func );
-    }
-    
-    /*─······································································─*/
+        if( !obj->alpn_list.null() ) 
+          { mbedtls_ssl_conf_alpn_protocols(&obj->conf, (const char**)obj->alpn_list.get()); }
+        if( obj->sni != nullptr ) 
+          { mbedtls_ssl_conf_sni(&obj->conf, sni_callback, obj->sni.get()); }
 
-    void set_nonbloking_mode() const noexcept {
-        SSL_set_mode( obj->ssl, 
-            SSL_MODE_ASYNC | SSL_MODE_AUTO_RETRY |
-            SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER  |
-            SSL_MODE_ENABLE_PARTIAL_WRITE        |
-            SSL_MODE_RELEASE_BUFFERS
-        );
-    }
+        if( !obj->crt_path.empty() && !obj->key_path.empty() ) {
 
-public: ssl_t() noexcept : obj( new NODE() ) {}
-    
-    virtual ~ssl_t() {
-        if( obj.count() > 1 ) { return; }
-            force_close();
-    }
-    
-    /*─······································································─*/
+            mbedtls_x509_crt_parse_file( &obj->cert, obj->crt_path.get() );
+            mbedtls_pk_parse_keyfile   ( &obj->pkey, obj->key_path.get()  , NULL, mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+            mbedtls_ssl_conf_own_cert  ( &obj->conf, &obj->cert, &obj->pkey );
 
-    ssl_t( const string_t& _key, const string_t& _cert, const string_t& _chain, onSNI* _func=nullptr ) : obj( new NODE() ) {
-        if( !fs::exists_file(_key) || !fs::exists_file(_cert) || !fs::exists_file(_chain) )
-            process::error("such key, cert or chain does not exist");
-        if( _func != nullptr ) obj->fnc = new onSNI(*_func); 
-             obj->key = _key;  obj->crt = _cert; obj->chn = _chain;
-    }
+        } elif( !obj->x509.null() ) { 
 
-    ssl_t( const string_t& _key, const string_t& _cert, const string_t& _chain, onSNI _func ) : obj( new NODE() ) {
-          *this = ssl_t( _key, _cert, _chain, &_func );
-    }
-    
-    /*─······································································─*/
+            auto cert = obj->x509->write_certificate_to_memory();
+            auto key  = obj->x509->write_private_key_to_memory();
 
-    ssl_t( const string_t& _key, const string_t& _cert, onSNI* _func=nullptr ) : obj( new NODE() ) {
-        if( !fs::exists_file(_key) || !fs::exists_file(_cert) )
-            process::error("such key or cert does not exist");
-        if( _func != nullptr ) obj->fnc = new onSNI(*_func); 
-             obj->key = _key;  obj->crt = _cert; 
-    }
+            mbedtls_x509_crt_parse   ( &obj->cert, (const uchar*)cert.get(), cert.size()+1 );
+            mbedtls_pk_parse_key     ( &obj->pkey, (const uchar*)key .get(), key .size()+1  , NULL, 0, mbedtls_ctr_drbg_random, &obj->ctr_drbg );
+            mbedtls_ssl_conf_own_cert( &obj->conf, &obj->cert, &obj->pkey );
 
-    ssl_t( const string_t& _key, const string_t& _cert, onSNI _func ) : obj( new NODE() ) {
-          *this = ssl_t( _key, _cert, &_func );
-    }
+        } else { return -1; }
+        
+        mbedtls_ssl_conf_rng     (&obj->conf, mbedtls_ctr_drbg_random, &obj->ctr_drbg);
+        mbedtls_ssl_conf_authmode(&obj->conf, MBEDTLS_SSL_VERIFY_NONE);
+
+        auto crt = obj->cert.next; while( crt!=nullptr ){
+             mbedtls_ssl_conf_ca_chain(&obj->conf, crt, NULL); 
+             crt = crt->next;
+        }
+
+        mbedtls_ssl_conf_min_version(&obj->conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+        mbedtls_ssl_conf_max_version(&obj->conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+        
+    return 1; }
 
     /*─······································································─*/
 
-    ssl_t( ssl_t xtc, int df ) : obj( new NODE() ) {
-        if( xtc.get_ctx() == nullptr ) process::error("ctx has no context");
-            obj->ctx = xtc.get_ctx(); obj->ssl = SSL_new(obj->ctx); 
-            obj->srv = xtc.is_server(); set_nonbloking_mode(); 
-            set_fd( df );
+public:
+
+    ssl_t( const string_t& key, const string_t& cert ) : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
+        mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
+        obj->key_path = key; obj->crt_path = cert;
+        obj->state = STATE::SSL_STATE_USED;
     }
-    
+
+    ssl_t( ssl_t& xtc, int /*unused*/ ) : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
+        mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
+        mbedtls_ssl_setup(&obj->ssl, &xtc.obj->conf);
+        obj->alpn  = xtc.get_alpn_protocol();
+        obj->state = STATE::SSL_STATE_USED;
+    }
+
+    ssl_t() : obj( 0UL ) { NODEPP_CRYPTO_INITIALIZATOR();
+        mbedtls_ctr_drbg_seed(&obj->ctr_drbg, mbedtls_entropy_func, &obj->entropy, NULL, 0);
+    thread_local static ptr_t<X509_t> cert; if( cert.null() ) {
+        cert= type::bind( X509_t() ); 
+        cert->generate( "Node", "Node", "Node" );
+    }   obj->state = STATE::SSL_STATE_USED; obj->x509 = cert; }
+
     /*─······································································─*/
 
-    int set_fd( int df ) noexcept { return obj->ssl==nullptr ? -1 : SSL_set_fd( obj->ssl, df ); }
-    int get_rfd()  const noexcept { return obj->ssl==nullptr ? -1 : SSL_get_rfd( obj->ssl ); }
-    int get_wfd()  const noexcept { return obj->ssl==nullptr ? -1 : SSL_get_wfd( obj->ssl ); }
-    int  get_fd()  const noexcept { return obj->ssl==nullptr ? -1 : SSL_get_fd( obj->ssl ); }
-    
-    /*─······································································─*/
+    int create_server() { obj->state|= STATE::SSL_STATE_SERVER; return configure_context(); }
 
-    void set_ctx_type( int type ) const noexcept { obj->tpy = type; }
-    SSL_CTX*  get_ctx()           const noexcept { return obj->ctx; }
-    SSL*      get_ssl()           const noexcept { return obj->ssl; }
-    bool    is_server()           const noexcept { return obj->srv; }
-    
-    /*─······································································─*/
+    int create_client() { obj->state&=~STATE::SSL_STATE_SERVER; return configure_context(); }
 
-    int create_server() const noexcept {
-        obj->ctx = create_server_context(); obj->srv = 1;
-        int  res = configure_context( obj->ctx, obj->key, obj->crt, obj->chn ); 
-        if( obj->fnc != nullptr ){ set_ctx_sni( obj->ctx, &obj->fnc ); } return res;
-    }
-    
-    int create_client() const noexcept {
-        obj->ctx = create_client_context(); obj->srv = 0; 
-        return configure_context( obj->ctx, obj->key, obj->crt, obj->chn );
-    }
-    
     /*─······································································─*/
 
     int set_hostname( const string_t& name ) const noexcept {
-        return SSL_set_tlsext_host_name( obj->ssl, name.data() );
+        if( !is_available() ){ return -1; }
+        return mbedtls_ssl_set_hostname( &obj->ssl, name.data() );
     }
 
     string_t get_hostname() const noexcept {
-        int type = SSL_get_servername_type( obj->ssl );
-        return SSL_get_servername( obj->ssl, type );
+        if( !is_available() || obj == nullptr ){ return nullptr; }
+        return obj->ssl.hostname;
     }
-    
+
     /*─······································································─*/
 
-    int _accept() const noexcept {
-        if( obj->ssl == nullptr ){ return -1; } 
-        int c = SSL_accept( obj->ssl );
-        if( c > 0 ){ obj->cnn = 1; }
-        return is_blocked(c) ? -2 : c;
-    }
-    
+    template<class T> int _connect( T* stream ) const noexcept { do {
+    if( is_connected() ){ break; }
+
+        mbedtls_ssl_set_bio( &obj->ssl, (void*)stream, bio_write, bio_read, NULL );
+        
+        int c = mbedtls_ssl_handshake( &obj->ssl ); if( c==0 ) {
+            const char* alpn = mbedtls_ssl_get_alpn_protocol( &obj->ssl );
+            obj->state|= STATE::SSL_STATE_CONNECTED;
+            obj->alpn  = alpn ? alpn : ""; break;
+        } elif( is_blocked( stream, c ) ){ return -2; } 
+
+    return -1; } while(0); return 1; }
+
     /*─······································································─*/
 
-    int _connect() const noexcept {
-        if( obj->ssl == nullptr ){ return -1; } 
-        int c = SSL_connect( obj->ssl );
-        if( c > 0 ){ obj->cnn = 1; }
-        return is_blocked(c) ? -2 : c;
-    }
+    template< class T >
+    int _read ( T* stream, char* bf, ulong sx ) const noexcept { return __read ( stream, bf, sx ); }
     
+    template< class T >
+    int _write( T* stream, char* bf, ulong sx ) const noexcept { return __write( stream, bf, sx ); }
+
     /*─······································································─*/
 
-    int accept() const noexcept { int c = 0;
-        while(( c=_accept() )==-2 ){ process::next(); } return c;
-    }
-    
+    template<class T>
+    int __read( T* stream, char* bf, ulong sx ) const noexcept {
+        if( !is_available()|| stream->is_closed() ){ return -1; }
+        int c=0; if( ( c=_connect ( stream ) )<=0 ){ return  c; }
+
+        mbedtls_ssl_set_bio(&obj->ssl, (void *)stream, bio_write, bio_read, NULL);
+        c= mbedtls_ssl_read( &obj->ssl,(uchar*)bf, sx ); 
+        
+    return is_blocked( stream, c ) ? -2 : c; }
+
+    template<class T>
+    int __write( T* stream, char* bf, ulong sx ) const noexcept {
+        if( !is_available()|| stream->is_closed() ){ return -1; }
+        int c=0; if( ( c=_connect ( stream ) )<=0 ){ return  c; }
+
+        mbedtls_ssl_set_bio(&obj->ssl, (void *)stream, bio_write, bio_read, NULL);
+        c=mbedtls_ssl_write(&obj->ssl, (const uchar*)bf, sx );
+        
+    return is_blocked( stream, c ) ? -2 : c; }
+
     /*─······································································─*/
 
-    int connect() const noexcept { int c = 0;
-        while(( c=_connect() )==-2 ){ process::next(); } return c;
-    }
-    
+    template< class T >
+    int _write_( T* stream, char* bf, const ulong& sx, ulong* sy ) const noexcept {
+    if( sx==0 || stream->is_closed() ){ return -1; } while( *sy<sx ) {
+        int c = __write( stream, bf + *sy, sx - *sy );
+        if( c==-2 ) /*--*/ { return -2; }
+        if( c > 0 ){ *sy+= c; continue; } 
+    break; } return *sy; }
+
+    template< class T >
+    int _read_( T* stream, char* bf, const ulong& sx, ulong* sy ) const noexcept {
+    if( sx==0 || stream->is_closed() ){ return -1; } while( *sy<sx ) {
+        int c = __read( stream, bf + *sy, sx - *sy );
+        if( c==-2 ) /*--*/ { return -2; }
+        if( c > 0 ){ *sy+= c; continue; } 
+    break; } return *sy; }
+
     /*─······································································─*/
 
-    ulong read( char* buffer, const ulong& size ) const noexcept { int c = 0;
-        while(( c=_read(buffer,size) )==-2 ){ process::next(); } return c;
+    void set_sni_callback ( const onSNI& callback ) const noexcept { 
+         obj->sni = type::bind( callback ); 
     }
-    
-    ulong write( char* buffer, const ulong& size ) const noexcept { int c = 0;
-        while(( c=_write(buffer,size) )==-2 ){ process::next(); } return c;
-    }
-    
+
+    string_t get_alpn_protocol() const noexcept { return obj->alpn; }
+
     /*─······································································─*/
 
-    int _read( char* bf, ulong sx ) const noexcept {
-        if( obj->ssl == nullptr ){ return -1; } int c = 0;
-        if( obj->cnn == 0 ) while( _accept()==-2 ){ return -2; }
-        return is_blocked( c=SSL_read( obj->ssl, bf, sx ) ) ? -2 : c;
-    }
-    
-    int _write( char* bf, ulong sx ) const noexcept {
-        if( obj->ssl == nullptr ){ return -1; } int c = 0;
-        if( obj->cnn == 0 ) while( _accept()==-2 ){ return -2; }
-        return is_blocked( c=SSL_write( obj->ssl, bf, sx ) ) ? -2 : c;
-    }
-    
-    /*─······································································─*/
+    int set_alpn_protocol_list( const initializer_t<string_t>& protocol_list ) const noexcept { 
+    if( protocol_list.empty() ){ return -1; }
+        obj->protocol_list = protocol_list;
 
-    void force_close() const noexcept {
-        if( obj->ssl != nullptr ){
-        if( this->is_server() ){
-            SSL_shutdown(obj->ssl);
-        }   SSL_free(obj->ssl); return;
-        } if ( obj->ctx != nullptr ){
-            SSL_CTX_free(obj->ctx); return;
+        obj->alpn_list.resize( protocol_list.size()+1 );
+        obj->alpn_list.fill  ( nullptr );
+
+        for( int x=protocol_list.size(); x-->0; ){ 
+             obj->alpn_list[x] = protocol_list[x].get(); 
         }
+
+    return  1; }
+
+    /*─······································································─*/
+
+    void free() { if( !is_available() ){ return; }
+         mbedtls_ssl_close_notify( &obj->ssl );
+         obj->state = STATE::SSL_STATE_UNKNOWN;
     }
 
-    void free() const noexcept { force_close(); } 
+}; }
+
+/*────────────────────────────────────────────────────────────────────────────*/
+
+#endif
+
+/*────────────────────────────────────────────────────────────────────────────*/
+
+#ifndef NODEPP_SSCOKET
+#define NODEPP_SSCOKET
+
+/*────────────────────────────────────────────────────────────────────────────*/
+
+namespace nodepp { class ssocket_t : public socket_t { public: ptr_t<ssl_t> ssl;
+    
+    ssocket_t( ssl_t ctx, int df, ulong size=NODEPP_CHUNK_SIZE ) noexcept :
+    socket_t ( df, size ), ssl({ ssl_t( ctx, df ) }) {}
+
+    ssocket_t( socket_t cli ) noexcept : socket_t( cli ), ssl( 0UL ){}
+
+    ssocket_t( int AF, int SOCK, int IPPROTO ) noexcept : 
+    socket_t ( AF, SOCK, IPPROTO ) , ssl( 0UL ){}
+
+    ssocket_t() noexcept : socket_t(), ssl( 0UL ) {}
+
+    /*─······································································─*/
+
+    virtual int __read( char* bf, const ulong& sx ) const noexcept override {
+        if ( process::millis() > get_recv_timeout() || is_closed() )
+           { return -1; } if ( sx==0 ) { return  0; }
+        if ( ssl.null() ) /*--------*/ { return -1; }
+        return ssl[0]._read( this, bf, sx ); 
+    }
+
+    virtual int __write( char* bf, const ulong& sx ) const noexcept override {
+        if ( process::millis() > get_send_timeout() || is_closed() )
+           { return -1; } if ( sx==0 ) { return  0; } 
+        if ( ssl.null() ) /*--------*/ { return -1; }
+        return ssl[0]._write( this, bf, sx ); 
+    }
     
 };}
 
 /*────────────────────────────────────────────────────────────────────────────*/
 
 #endif
+
+/*────────────────────────────────────────────────────────────────────────────*/
